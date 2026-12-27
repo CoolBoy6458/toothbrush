@@ -39,6 +39,7 @@ const gl = canvas.getContext("webgl", {
 });
 
 const ARENA = 56;
+const BOT_RADIUS = 0.35;
 const COVER_OBSTACLES = [
   { x: -11, z: -9, halfX: 3.4, halfZ: 2.2, halfY: 1.45 },
   { x: 12, z: -8, halfX: 3.2, halfZ: 2.0, halfY: 1.35 },
@@ -69,6 +70,53 @@ let aPosition, aNormal, uMvp, uModel, uNormal, uColor, uEye, uEmissive;
 let viewportWidth = 0, viewportHeight = 0, dpr = 1;
 let noticeTimer = 0;
 let mouseLookFallback = false, lastPointerX = null, lastPointerY = null;
+let audioContext = null;
+
+const SOUND_EFFECTS = {
+  start: { from: 360, to: 620, duration: 0.18, type: "sine", volume: 0.045 },
+  fire: { from: 150, to: 48, duration: 0.075, type: "sawtooth", volume: 0.055 },
+  botFire: { from: 230, to: 105, duration: 0.12, type: "square", volume: 0.025 },
+  hit: { from: 880, to: 430, duration: 0.09, type: "triangle", volume: 0.045 },
+  botDown: { from: 480, to: 105, duration: 0.2, type: "square", volume: 0.055 },
+  damage: { from: 190, to: 65, duration: 0.24, type: "sawtooth", volume: 0.07 },
+  pickup: { from: 420, to: 920, duration: 0.22, type: "triangle", volume: 0.05 },
+  wave: { from: 330, to: 660, duration: 0.34, type: "sine", volume: 0.05 },
+  gameOver: { from: 260, to: 62, duration: 0.48, type: "triangle", volume: 0.065 }
+};
+
+function playSound(name) {
+  const effect = SOUND_EFFECTS[name];
+  if (!effect) return;
+
+  const AudioContextConstructor = window.AudioContext || window.webkitAudioContext;
+  if (!AudioContextConstructor) {
+    console.warn("Game sound effects are unavailable in this browser.");
+    return;
+  }
+
+  try {
+    if (!audioContext) audioContext = new AudioContextConstructor();
+    if (audioContext.state === "suspended") {
+      audioContext.resume().catch(error => console.error("Could not resume game audio.", error));
+    }
+
+    const now = audioContext.currentTime;
+    const oscillator = audioContext.createOscillator();
+    const gain = audioContext.createGain();
+    oscillator.type = effect.type;
+    oscillator.frequency.setValueAtTime(effect.from, now);
+    oscillator.frequency.exponentialRampToValueAtTime(effect.to, now + effect.duration);
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.exponentialRampToValueAtTime(effect.volume, now + 0.008);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + effect.duration);
+    oscillator.connect(gain);
+    gain.connect(audioContext.destination);
+    oscillator.start(now);
+    oscillator.stop(now + effect.duration);
+  } catch (error) {
+    console.error("Could not play game sound effect.", error);
+  }
+}
 
 const vertexShader = `
 attribute vec3 aPosition;
@@ -497,6 +545,7 @@ function collectChests() {
     currentWeapon = chest.contents.weapon;
     const healed = Math.min(chest.contents.heal, 100 - player.health);
     player.health += healed;
+    playSound("pickup");
     showNotice(`${currentWeapon.name} + Medkit (+${healed} HP)`);
     updateHud();
   }
@@ -658,6 +707,7 @@ function start() {
     return;
   }
   reset();
+  playSound("start");
   state.active = true;
   menu.classList.add("hidden");
   state.last = performance.now();
@@ -683,10 +733,11 @@ function spawnBot() {
   const difficulty = DIFFICULTY[settings.difficulty];
   if (bots.length === 0) {
     const baseSpeed = 1.15 + state.wave * 0.075;
+    const spawn = findBotSpawn(true);
     bots.push({
-      x: (Math.random() - 0.5) * 10,
+      x: spawn.x,
       y: 0,
-      z: player.z - 18,
+      z: spawn.z,
       health: 1,
       speed: baseSpeed * difficulty.speed,
       baseSpeed,
@@ -699,14 +750,13 @@ function spawnBot() {
     updateHud();
     return;
   }
-  const angle = Math.random() * Math.PI * 2;
-  const radius = 17 + Math.random() * 7;
+  const spawn = findBotSpawn(false);
   const fast = state.wave > 2 && Math.random() < 0.22;
   const baseSpeed = (fast ? 1.85 : 1.05) + state.wave * 0.075;
   bots.push({
-    x: Math.cos(angle) * radius,
+    x: spawn.x,
     y: 0,
-    z: Math.sin(angle) * radius,
+    z: spawn.z,
     health: state.wave > 4 ? 2 : 1,
     speed: baseSpeed * difficulty.speed,
     baseSpeed,
@@ -717,6 +767,38 @@ function spawnBot() {
     phase: Math.random() * Math.PI * 2
   });
   updateHud();
+}
+
+function findBotSpawn(inFront) {
+  for (let attempt = 0; attempt < 40; attempt++) {
+    const radius = inFront ? 18 + Math.random() * 4 : 17 + Math.random() * 7;
+    let x, z;
+    if (inFront) {
+      x = (Math.random() - 0.5) * 10;
+      z = player.z - radius;
+    } else {
+      const angle = Math.random() * Math.PI * 2;
+      x = Math.cos(angle) * radius;
+      z = Math.sin(angle) * radius;
+    }
+    if (Math.abs(x) < ARENA - 2 && Math.abs(z) < ARENA - 2 &&
+        !blocked(x, z, BOT_RADIUS + 0.08) && Math.hypot(x - player.x, z - player.z) > 4) {
+      return { x, z };
+    }
+  }
+
+  const fallbackSpawns = [
+    { x: ARENA - 3, z: ARENA - 3 },
+    { x: -ARENA + 3, z: ARENA - 3 },
+    { x: ARENA - 3, z: -ARENA + 3 },
+    { x: -ARENA + 3, z: -ARENA + 3 }
+  ];
+  const fallback = fallbackSpawns.find(point =>
+    !blocked(point.x, point.z, BOT_RADIUS + 0.08) &&
+    Math.hypot(point.x - player.x, point.z - player.z) > 4
+  );
+  if (!fallback) throw new Error("Could not find a clear bot spawn position.");
+  return fallback;
 }
 
 function segmentBlocked(x0, y0, z0, x1, y1, z1) {
@@ -759,6 +841,7 @@ function shoot() {
   if (player.cooldown > 0 || !state.active) return;
   player.cooldown = currentWeapon.cooldown;
   state.muzzle = 0.06;
+  playSound("fire");
   const fx = Math.sin(player.yaw) * Math.cos(player.pitch);
   const fy = Math.sin(player.pitch);
   const fz = -Math.cos(player.yaw) * Math.cos(player.pitch);
@@ -783,11 +866,13 @@ function shoot() {
     }
   }
   if (target) {
+    playSound("hit");
     target.hit = 0.2;
     target.health -= currentWeapon.damage;
     state.hitFlash = 0.15;
     hitMarker.classList.add("visible");
     if (target.health <= 0) {
+      playSound("botDown");
       bots.splice(bots.indexOf(target), 1);
       state.score += target.fast ? 25 : 15;
       state.killed++;
@@ -796,6 +881,7 @@ function shoot() {
         state.killed = 0;
         state.nextWave += 5;
         player.health = Math.min(100, player.health + 14);
+        playSound("wave");
         showNotice("WAVE " + state.wave);
       }
       updateHud();
@@ -848,12 +934,18 @@ function update(dt) {
     let distance = Math.hypot(ex, ez) || 1;
     ex /= distance; ez /= distance;
     if (distance > 1.15) {
-      const nx = bot.x + ex * bot.speed * dt;
-      const nz = bot.z + ez * bot.speed * dt;
-      if (!blocked(nx, bot.z)) bot.x = nx;
-      if (!blocked(bot.x, nz)) bot.z = nz;
+      const waypoint = findBotWaypoint(bot);
+      let moveX = waypoint.x - bot.x, moveZ = waypoint.z - bot.z;
+      const moveLength = Math.hypot(moveX, moveZ) || 1;
+      moveX /= moveLength;
+      moveZ /= moveLength;
+      const nx = bot.x + moveX * bot.speed * dt;
+      const nz = bot.z + moveZ * bot.speed * dt;
+      if (!blocked(nx, bot.z, BOT_RADIUS + 0.08)) bot.x = nx;
+      if (!blocked(bot.x, nz, BOT_RADIUS + 0.08)) bot.z = nz;
     } else if (bot.attack <= 0) {
       player.health = Math.max(0, player.health - difficulty.meleeDamage);
+      playSound("damage");
       bot.attack = 0.85;
       state.damageFlash = 0.28;
       updateHud();
@@ -877,6 +969,7 @@ function update(dt) {
           vz: aimZ / aimLength * shotSpeed,
           life: 3
         });
+        playSound("botFire");
         bot.fireCooldown = (1.7 + Math.random() * 0.9) * difficulty.fireInterval;
       } else {
         bot.fireCooldown = 0.35;
@@ -901,6 +994,7 @@ function update(dt) {
     if (dx * dx + dy * dy + dz * dz < 0.55 * 0.55) {
       hostileShots.splice(i, 1);
       player.health = Math.max(0, player.health - difficulty.shotDamage);
+      playSound("damage");
       state.damageFlash = 0.28;
       updateHud();
       if (player.health === 0) endGame();
@@ -911,16 +1005,107 @@ function update(dt) {
   state.damageFlash = Math.max(0, state.damageFlash - dt);
 }
 
-function blocked(x, z) {
+function blocked(x, z, radius = BOT_RADIUS) {
   for (const cover of COVER_OBSTACLES) {
-    if (Math.abs(x - cover.x) < cover.halfX + 0.35 &&
-        Math.abs(z - cover.z) < cover.halfZ + 0.35) return true;
+    if (Math.abs(x - cover.x) < cover.halfX + radius &&
+        Math.abs(z - cover.z) < cover.halfZ + radius) return true;
   }
   return false;
 }
 
+function segmentBlockedForBot(x0, z0, x1, z1, clearance) {
+  const dx = x1 - x0, dz = z1 - z0;
+  for (const cover of COVER_OBSTACLES) {
+    const minX = cover.x - cover.halfX - clearance;
+    const maxX = cover.x + cover.halfX + clearance;
+    const minZ = cover.z - cover.halfZ - clearance;
+    const maxZ = cover.z + cover.halfZ + clearance;
+    let tMin = 0, tMax = 1;
+    for (const [origin, delta, min, max] of [[x0, dx, minX, maxX], [z0, dz, minZ, maxZ]]) {
+      if (Math.abs(delta) < 0.000001) {
+        if (origin < min || origin > max) {
+          tMin = 2;
+          break;
+        }
+        continue;
+      }
+      let near = (min - origin) / delta;
+      let far = (max - origin) / delta;
+      if (near > far) [near, far] = [far, near];
+      tMin = Math.max(tMin, near);
+      tMax = Math.min(tMax, far);
+      if (tMin > tMax) break;
+    }
+    if (tMin <= tMax && tMax >= 0 && tMin <= 1) return true;
+  }
+  return false;
+}
+
+function findBotWaypoint(bot) {
+  const goal = { x: player.x, z: player.z };
+  const clearance = BOT_RADIUS + 0.5;
+  if (!segmentBlockedForBot(bot.x, bot.z, goal.x, goal.z, BOT_RADIUS + 0.08)) return goal;
+
+  const nodes = [{ x: bot.x, z: bot.z }];
+  for (const cover of COVER_OBSTACLES) {
+    const minX = cover.x - cover.halfX - clearance;
+    const maxX = cover.x + cover.halfX + clearance;
+    const minZ = cover.z - cover.halfZ - clearance;
+    const maxZ = cover.z + cover.halfZ + clearance;
+    for (const point of [
+      { x: minX, z: minZ },
+      { x: minX, z: maxZ },
+      { x: maxX, z: minZ },
+      { x: maxX, z: maxZ }
+    ]) {
+      if (Math.abs(point.x) >= ARENA - 2 || Math.abs(point.z) >= ARENA - 2 ||
+          blocked(point.x, point.z, clearance) ||
+          nodes.some(node => Math.hypot(node.x - point.x, node.z - point.z) < 0.05)) continue;
+      nodes.push(point);
+    }
+  }
+  nodes.push(goal);
+
+  const goalIndex = nodes.length - 1;
+  const distances = Array(nodes.length).fill(Infinity);
+  const previous = Array(nodes.length).fill(-1);
+  const visited = Array(nodes.length).fill(false);
+  distances[0] = 0;
+
+  for (let count = 0; count < nodes.length; count++) {
+    let current = -1;
+    for (let i = 0; i < nodes.length; i++) {
+      if (!visited[i] && (current === -1 || distances[i] < distances[current])) current = i;
+    }
+    if (current === -1 || !Number.isFinite(distances[current])) break;
+    if (current === goalIndex) break;
+    visited[current] = true;
+
+    for (let next = 1; next < nodes.length; next++) {
+      if (visited[next] || segmentBlockedForBot(
+        nodes[current].x, nodes[current].z, nodes[next].x, nodes[next].z, BOT_RADIUS + 0.08
+      )) continue;
+      const edge = Math.hypot(nodes[current].x - nodes[next].x, nodes[current].z - nodes[next].z);
+      const candidate = distances[current] + edge;
+      if (candidate < distances[next]) {
+        distances[next] = candidate;
+        previous[next] = current;
+      }
+    }
+  }
+
+  if (previous[goalIndex] === -1) return goal;
+  let waypointIndex = goalIndex;
+  while (previous[waypointIndex] !== 0 && previous[waypointIndex] !== -1) {
+    waypointIndex = previous[waypointIndex];
+  }
+  return nodes[waypointIndex];
+}
+
 function endGame() {
+  if (!state.active) return;
   state.active = false;
+  playSound("gameOver");
   if (document.pointerLockElement === canvas) document.exitPointerLock();
   menuText.textContent = `Final score: ${state.score} · You reached wave ${state.wave}`;
   startBtn.textContent = "TRY AGAIN";
